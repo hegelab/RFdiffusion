@@ -4,11 +4,13 @@ from omegaconf import DictConfig
 import torch
 import torch.nn.functional as nn
 from rfdiffusion.diffusion import get_beta_schedule
+from scipy.spatial.distance import cdist
 from scipy.spatial.transform import Rotation as scipy_R
 from rfdiffusion.util import rigid_from_3_points
 from rfdiffusion.util_module import ComputeAllAtomCoords
 from rfdiffusion import util
 import random
+import re
 import logging
 from rfdiffusion.inference import model_runners
 import glob
@@ -94,9 +96,11 @@ def get_next_frames(xt, px0, t, diffuser, so3_type, diffusion_mask, noise_scale=
 def get_mu_xt_x0(xt, px0, t, beta_schedule, alphabar_schedule, eps=1e-6):
     """
     Given xt, predicted x0 and the timestep t, give mu of x(t-1)
-    Assumes t is 0 indexed
+    Uses one-indexed diffusion time.
     """
     # sigma is predefined from beta. Often referred to as beta tilde t
+    if t == 1:
+        return px0[:, 1, :], beta_schedule.new_zeros(())
     t_idx = t - 1
     sigma = (
         (1 - alphabar_schedule[t_idx - 1]) / (1 - alphabar_schedule[t_idx])
@@ -310,7 +314,7 @@ class Denoise:
         L, n_atom, _ = xT.shape  # A is number of atoms
         atom_mask = ~torch.isnan(px0)
         # convert to numpy arrays
-        px0 = px0.cpu().detach().numpy()
+        px0 = px0.cpu().detach().numpy().copy()
         xT = xT.cpu().detach().numpy()
         diffusion_mask = diffusion_mask.cpu().detach().numpy()
 
@@ -495,8 +499,8 @@ class Denoise:
         # This is never used so just make it a fudged tensor - NRB
         torsions_next = torch.zeros(1, 1)
 
-        if include_motif_sidechains:
-            fullatom_next[:, diffusion_mask, :14] = xt[None, diffusion_mask]
+        fixed_atoms = 14 if include_motif_sidechains else 4
+        fullatom_next[:, diffusion_mask, :fixed_atoms] = xt[None, diffusion_mask, :fixed_atoms]
 
         return fullatom_next.squeeze()[:, :14, :], px0
 
@@ -524,60 +528,81 @@ def parse_pdb(filename, **kwargs):
 
 
 def parse_pdb_lines(lines, parse_hetatom=False, ignore_het_h=True):
-    # indices of residues observed in the structure
-    res, pdb_idx = [],[]
-    for l in lines:
-        if l[:4] == "ATOM" and l[12:16].strip() == "CA":
-            res.append((l[22:26], l[17:20]))
-            # chain letter, res num
-            pdb_idx.append((l[21:22].strip(), int(l[22:26].strip())))
-    seq = [util.aa2num[r[1]] if r[1] in util.aa2num.keys() else 20 for r in res]
-    pdb_idx = [
-        (l[21:22].strip(), int(l[22:26].strip()))
-        for l in lines
-        if l[:4] == "ATOM" and l[12:16].strip() == "CA"
-    ]  # chain letter, res num
-
-    # 4 BB + up to 10 SC atoms
-    xyz = np.full((len(res), 14, 3), np.nan, dtype=np.float32)
-    for l in lines:
-        if l[:4] != "ATOM":
-            continue
-        chain, resNo, atom, aa = (
-            l[21:22],
-            int(l[22:26]),
-            " " + l[12:16].strip().ljust(3),
-            l[17:20],
+    # Use one model for atoms and ligands. Never merge coordinates across models.
+    lines = list(lines)
+    first_model = next((i for i, line in enumerate(lines) if line.startswith("MODEL ")), None)
+    if first_model is not None:
+        lines = lines[first_model + 1:]
+        end_model = next(
+            (i for i, line in enumerate(lines) if line.startswith(("ENDMDL", "MODEL "))),
+            len(lines),
         )
-        if (chain,resNo) in pdb_idx:
-            idx = pdb_idx.index((chain, resNo))
-            # for i_atm, tgtatm in enumerate(util.aa2long[util.aa2num[aa]]):
-            for i_atm, tgtatm in enumerate(
-                util.aa2long[util.aa2num[aa]][:14]
-                ):
-                if (
-                    tgtatm is not None and tgtatm.strip() == atom.strip()
-                    ):  # ignore whitespace
-                    xyz[idx, i_atm, :] = [float(l[30:38]), float(l[38:46]), float(l[46:54])]
-                    break
+        lines = lines[:end_model]
 
-    # save atom mask
-    mask = np.logical_not(np.isnan(xyz[..., 0]))
-    xyz[np.isnan(xyz[..., 0])] = 0.0
+    residues = {}
+    previous_key = None
+    for line in lines:
+        if line.startswith("TER"):
+            previous_key = None
+        if not line.startswith("ATOM  "):
+            continue
+        key = (line[21].strip(), int(line[22:26]))
+        if line[26].strip():
+            raise ValueError(
+                f"Insertion-coded residue {line[21:27].strip()} cannot be addressed "
+                "by RFdiffusion contigs. Renumber the input and update residue requests."
+            )
+        if key != previous_key and key in residues:
+            raise ValueError(f"Repeated PDB residue {key}")
+        previous_key = key
+        conformers = residues.setdefault(key, {})
+        altloc = line[16].strip()
+        atom = line[12:16].strip()
+        atoms = conformers.setdefault(altloc, {})
+        if atom in atoms:
+            raise ValueError(f"Duplicate atom {atom} at residue {key}, alternate {altloc!r}")
+        atoms[atom] = line
 
-    # remove duplicated (chain, resi)
-    new_idx = []
-    i_unique = []
-    for i, idx in enumerate(pdb_idx):
-        if idx not in new_idx:
-            new_idx.append(idx)
-            i_unique.append(i)
+    pdb_idx, seq, coordinates = [], [], []
+    for key, conformers in residues.items():
+        shared = conformers.get("", {})
+        alternates = [alt for alt in conformers if alt]
+        if alternates:
+            # Prefer a conformer with a CA, then its occupancy. When the CA is
+            # shared, rank by mean occupancy. Break ties by alternate ID.
+            def alternate_rank(alt):
+                atoms = conformers[alt]
+                occupancy = lambda line: float(line[54:60].strip() or 0)
+                if "CA" in atoms:
+                    return (0, -occupancy(atoms["CA"]), alt)
+                return (1, -np.mean([occupancy(line) for line in atoms.values()]), alt)
 
-    pdb_idx = new_idx
-    xyz = xyz[i_unique]
-    mask = mask[i_unique]
+            selected = conformers[min(alternates, key=alternate_rank)]
+        else:
+            selected = {}
+        atoms = {**shared, **selected}
+        if "CA" not in atoms:
+            continue
+        name = atoms["CA"][17:20]
+        if any(line[17:20] != name for line in atoms.values()):
+            raise ValueError(f"Inconsistent residue names in the selected conformer at {key}")
+        aa = util.aa2num.get(name, 20)
+        row = np.full((14, 3), np.nan, dtype=np.float32)
+        for i, atom in enumerate(util.aa2long[aa][:14]):
+            if atom is not None and atom.strip() in atoms:
+                line = atoms[atom.strip()]
+                row[i] = [float(line[start:start + 8]) for start in (30, 38, 46)]
+        pdb_idx.append(key)
+        seq.append(aa)
+        coordinates.append(row)
 
-    seq = np.array(seq)[i_unique]
+    if not pdb_idx:
+        raise ValueError("No protein residues with CA records in the selected PDB model")
+    xyz = np.stack(coordinates)
+    mask = np.isfinite(xyz).all(axis=-1)
+    if not mask[:, 1].all():
+        raise ValueError("Nonfinite CA coordinate in the selected PDB model")
+    xyz[~mask] = np.nan
 
     out = {
         "xyz": xyz,  # cartesian coordinates, [Lx14]
@@ -585,7 +610,7 @@ def parse_pdb_lines(lines, parse_hetatom=False, ignore_het_h=True):
         "idx": np.array(
             [i[1] for i in pdb_idx]
         ),  # residue numbers in the PDB file, [L]
-        "seq": np.array(seq),  # amino acid sequence, [L]
+        "seq": np.array(seq, dtype=np.int64),  # amino acid sequence, [L]
         "pdb_idx": pdb_idx,  # list of (chain letter, residue number) in the pdb file, [L]
     }
 
@@ -593,7 +618,7 @@ def parse_pdb_lines(lines, parse_hetatom=False, ignore_het_h=True):
     if parse_hetatom:
         xyz_het, info_het = [], []
         for l in lines:
-            if l[:6] == "HETATM" and not (ignore_het_h and l[77] == "H"):
+            if l[:6] == "HETATM" and not (ignore_het_h and l[76:78].strip() == "H"):
                 info_het.append(
                     dict(
                         idx=int(l[7:11]),
@@ -615,7 +640,7 @@ def process_target(pdb_path, parse_hetatom=False, center=True):
     target_struct = parse_pdb(pdb_path, parse_hetatom=parse_hetatom)
 
     # Zero-center positions
-    ca_center = target_struct["xyz"][:, :1, :].mean(axis=0, keepdims=True)
+    ca_center = target_struct["xyz"][:, 1:2, :].mean(axis=0, keepdims=True)
     if not center:
         ca_center = 0
     xyz = torch.from_numpy(target_struct["xyz"] - ca_center)
@@ -642,22 +667,147 @@ def process_target(pdb_path, parse_hetatom=False, center=True):
 
 
 def get_idx0_hotspots(mappings, ppi_conf, binderlen):
-    """
-    Take pdb-indexed hotspot resudes and the length of the binder, and makes the 0-indexed tensor of hotspots
-    """
+    """Resolve requested PDB keys to zero-based receptor rows in the complex."""
+    requested = ppi_conf.hotspot_res
+    if requested is None:
+        return None
 
-    hotspot_idx = None
-    if binderlen > 0:
-        if ppi_conf.hotspot_res is not None:
-            assert all(
-                [i[0].isalpha() for i in ppi_conf.hotspot_res]
-            ), "Hotspot residues need to be provided in pdb-indexed form. E.g. A100,A103"
-            hotspots = [(i[0], int(i[1:])) for i in ppi_conf.hotspot_res]
-            hotspot_idx = []
-            for i, res in enumerate(mappings["receptor_con_ref_pdb_idx"]):
-                if res in hotspots:
-                    hotspot_idx.append(mappings["receptor_con_hal_idx0"][i])
-    return hotspot_idx
+    receptor_rows = dict(zip(
+        mappings.get("receptor_con_ref_pdb_idx", ()),
+        mappings.get("receptor_con_hal_idx0", ()),
+    ))
+    hotspot_rows = []
+    for label in requested:
+        match = re.fullmatch(r"([A-Za-z])(-?\d+)", str(label))
+        if not match:
+            raise ValueError(f"Invalid hotspot {label!r}. Expected an input PDB key such as A100.")
+        key = (match[1], int(match[2]))
+        if not binderlen or key not in receptor_rows:
+            raise ValueError(f"Hotspot {label} is not in the selected receptor contig")
+        row = binderlen + int(receptor_rows[key])
+        if row not in hotspot_rows:
+            hotspot_rows.append(row)
+    return hotspot_rows
+
+
+def _interface_metrics(binder, target, hotspots):
+    """Measure CA contacts and interchain clashes between emitted backbone atoms."""
+    ca_dist = cdist(binder[:, 1], target[:, 1])
+    binder_rows, binder_atoms = np.where(np.isfinite(binder).all(axis=-1))
+    target_rows, target_atoms = np.where(np.isfinite(target).all(axis=-1))
+    atom_dist = cdist(binder[binder_rows, binder_atoms], target[target_rows, target_atoms])
+    clashes = atom_dist < 2.0
+    close_binder, close_target = np.where(atom_dist < 1.0)
+    severe_pairs = len(set(zip(binder_rows[close_binder], target_rows[close_target])))
+    return {
+        "ca_contact_pairs": int((ca_dist <= 8.0).sum()),
+        "target_residues_in_contact": int((ca_dist <= 8.0).any(axis=0).sum()),
+        "hotspot_nearest_binder_ca_a": ca_dist[:, hotspots].min(axis=0).tolist(),
+        "backbone_clash_atom_pairs": int(clashes.sum()),
+        "severe_clash_atom_pairs": len(close_binder),
+        "severe_clash_residue_pairs": severe_pairs,
+        "minimum_interchain_atom_distance_a": float(atom_dist.min()),
+    }
+
+
+def assess_binder_complex(raw, binderlen, contig, target, hotspots, output_keys):
+    """Build the reference-target complex and screen for unambiguous failures.
+
+    The raw coordinates are read-only here. All target RMSDs use the one global
+    receptor fit. Contact and clash counts use each complex's own geometry.
+    """
+    qc = {
+        "status": "rejected",
+        "reasons": [],
+        "flags": [],
+        "raw": None,
+        "reference_target": None,
+        "cutoffs_a": {"ca_contact": 8.0, "backbone_clash": 2.0,
+                      "severe_backbone_clash": 1.0, "catastrophic_overlap": 0.5,
+                      "hotspot_neighborhood": 8.0},
+    }
+
+    raw = raw.detach().cpu().numpy()
+    target_keys = target["pdb_idx"]
+    target_rows = contig.ref_idx0_receptor
+    hotspot_rows = [] if hotspots is None else list(hotspots)
+    if (
+        not 0 < binderlen < len(raw)
+        or len(output_keys) != len(raw)
+        or len(set(output_keys)) != len(output_keys)
+        or len(contig.rf) != len(raw)
+        or len(target_rows) != len(raw) - binderlen
+        or contig.hal_idx0_receptor != list(range(len(target_rows)))
+        or len(set(target_rows)) != len(target_rows)
+        or any(not 0 <= row < len(target_keys) for row in target_rows)
+        or [target_keys[row] for row in target_rows] != contig.receptor
+        or output_keys[binderlen:] != contig.receptor
+        or any(not binderlen <= row < len(raw) for row in hotspot_rows)
+    ):
+        qc["reasons"].append("invalid_target_mapping")
+        return None, qc
+
+    original = target["xyz_27"][target_rows, :4].detach().cpu().numpy()
+    if not np.isfinite(raw[:, :3]).all() or not np.isfinite(original[:, :3]).all():
+        qc["reasons"].append("nonfinite_required_backbone")
+        return None, qc
+    if np.isinf(raw).any() or np.isinf(original).any():
+        qc["reasons"].append("infinite_backbone_atom")
+        return None, qc
+
+    reference_bb = original[:, :3].reshape(-1, 3).astype(np.float64)
+    predicted_bb = raw[binderlen:, :3].reshape(-1, 3).astype(np.float64)
+    if any(np.linalg.matrix_rank(bb - bb.mean(axis=0)) < 2 for bb in (reference_bb, predicted_bb)):
+        qc["reasons"].append("degenerate_target_alignment")
+        return None, qc
+    _, rotation = util.calc_rmsd(reference_bb, predicted_bb, eps=0)
+    aligned = (raw - predicted_bb.mean(axis=0)) @ rotation + reference_bb.mean(axis=0)
+    reference_pose = aligned.copy()
+    reference_pose[binderlen:] = original
+
+    hotspots_local = np.asarray(hotspot_rows, dtype=int) - binderlen
+    neighborhood = cdist(original[:, 1], original[hotspots_local, 1]) <= 8.0
+    qc["hotspot_pdb_idx"] = [
+        [output_keys[row][0], int(output_keys[row][1])] for row in hotspot_rows
+    ]
+    qc["hotspot_neighborhood_size"] = int(neighborhood.any(axis=1).sum())
+    for name, pose, fitted in (
+        ("raw", raw, aligned), ("reference_target", reference_pose, reference_pose),
+    ):
+        squared_error = ((fitted[binderlen:, :3] - original[:, :3]) ** 2).sum(axis=-1)
+        local = squared_error[neighborhood.any(axis=1)]
+        metrics = _interface_metrics(pose[:binderlen], pose[binderlen:], hotspots_local)
+        metrics["target_backbone_rmsd_a"] = float(np.sqrt(squared_error.mean()))
+        metrics["hotspot_local_backbone_rmsd_a"] = float(np.sqrt(local.mean())) if local.size else None
+        metrics["per_hotspot_local_backbone_rmsd_a"] = [
+            float(np.sqrt(squared_error[mask].mean())) for mask in neighborhood.T
+        ]
+        qc[name] = metrics
+        if not metrics["ca_contact_pairs"]:
+            qc["flags"].append(f"{name}_no_ca_contacts")
+        if metrics["backbone_clash_atom_pairs"]:
+            qc["flags"].append(f"{name}_backbone_clashes")
+
+    binder = raw[:binderlen, :3]
+    bonds = np.linalg.norm(np.diff(binder, axis=1), axis=-1)
+    ca_dist = cdist(binder[:, 1], binder[:, 1])
+    rf_idx = np.asarray(contig.rf[:binderlen])
+    bonded = np.diff(rf_idx) == 1
+    ca_steps = np.diag(ca_dist, k=1)[bonded]
+    nonlocal_pairs = np.abs(rf_idx[:, None] - rf_idx[None, :]) > 1
+    if ((bonds < 0.8) | (bonds > 2.2)).any() or ((ca_steps < 2.0) | (ca_steps > 6.0)).any():
+        qc["reasons"].append("gross_binder_backbone_distortion")
+    if (ca_dist[nonlocal_pairs] < 1.5).any():
+        qc["reasons"].append("gross_binder_self_overlap")
+    if all(
+        qc[name]["severe_clash_residue_pairs"] >= 3
+        or qc[name]["minimum_interchain_atom_distance_a"] < 0.5
+        for name in ("raw", "reference_target")
+    ):
+        qc["reasons"].append("severe_interface_clashes_in_both_complexes")
+    if not qc["reasons"]:
+        qc["status"] = "retained"
+    return torch.as_tensor(reference_pose, dtype=torch.float32), qc
 
 
 class BlockAdjacency:

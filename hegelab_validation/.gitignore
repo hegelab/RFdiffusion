@@ -1,0 +1,6 @@
+results/
+.snakemake/
+models/
+__pycache__/
+.pytest_cache/
+*.pt

@@ -504,7 +504,11 @@ class IGSO3:
         # R_t @ hat(Score_approx) is the score approximation in the Lie algebra
         # SO(3) (i.e. the output of Algorithm 1)
         Omega = torch.linalg.norm(R_0t_rotvec, axis=-1).numpy()
-        Score_approx = R_0t_rotvec * (self.score_norm(t, Omega) / Omega)[:, None]
+        radial_score = self.score_norm(t, Omega)
+        score_per_angle = np.divide(
+            radial_score, Omega, out=np.zeros_like(Omega), where=Omega > 0
+        )
+        Score_approx = R_0t_rotvec * score_per_angle[:, None]
 
         # Compute scaling for score and sampled noise (following Eq 6 of [2])
         continuous_t = t / self.T
@@ -526,7 +530,7 @@ class IGSO3:
         # self.step_size) with tangent Gaussian.
         Perturb_tangent = Delta_r + rot_g * np.sqrt(self.step_size) * Z
         if mask is not None:
-            Perturb_tangent *= (1 - mask.long())[:, None, None]
+            Perturb_tangent *= (1 - mask.long())[:, None]
         Perturb = igso3.Exp(Perturb_tangent)
 
         if return_perturb:
@@ -679,12 +683,12 @@ class Diffuser:
         # diffused_BB is [t_steps,L,3,3]
         t_steps, L = diffused_BB.shape[:2]
 
-        diffused_fa = torch.zeros(t_steps, L, 27, 3)
+        diffused_fa = torch.full((t_steps, L, 27, 3), float("nan"))
         diffused_fa[:, :, :3, :] = diffused_BB
 
-        # Add in sidechains from motif
-        if include_motif_sidechains:
-            diffused_fa[:, diffusion_mask, :14, :] = xyz_true[None, diffusion_mask, :14]
+        # Keep observed motif backbone atoms, whether or not sidechains are used.
+        fixed_atoms = 14 if include_motif_sidechains else 4
+        diffused_fa[:, diffusion_mask, :fixed_atoms] = xyz_true[None, diffusion_mask, :fixed_atoms]
 
         if t_list is None:
             fa_stack = diffused_fa

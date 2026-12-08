@@ -1,3 +1,4 @@
+import re
 import sys
 import numpy as np
 import random
@@ -125,12 +126,14 @@ class ContigMap:
         # Handle provide seq. This is zero-indexed, and used only for partial diffusion
         if provide_seq is not None:
             for i in provide_seq:
-                if "-" in i:
-                    self.inpaint_seq[
-                        int(i.split("-")[0]) : int(i.split("-")[1]) + 1
-                    ] = True
-                else:
-                    self.inpaint_seq[int(i)] = True
+                match = re.fullmatch(r"(\d+)(?:-(\d+))?", str(i))
+                if not match:
+                    raise ValueError(f"Invalid provide_seq position or inclusive range {i!r}")
+                start = int(match[1])
+                end = int(match[2] or match[1])
+                if not 0 <= start <= end < len(self.ref):
+                    raise ValueError(f"provide_seq range {i!r} is outside 0–{len(self.ref) - 1}")
+                self.inpaint_seq[start:end + 1] = True
 
         """
         We have now added the ability to specify the secondary structure of provided sequence.
@@ -332,6 +335,8 @@ class ContigMap:
             receptor_hal = [
                 (i[0], i[1] + inpaint_hal[-1][1]) for i in receptor_hal
             ]  # rosetta-like numbering
+        if len(set(receptor)) != len(receptor):
+            raise ValueError("Overlapping receptor fragments select the same input residue")
         # get rf indexes, with chain breaks
         inpaint_rf = np.arange(0, len(inpaint))
         receptor_rf = np.arange(len(inpaint) + 200, len(inpaint) + len(receptor) + 200)
@@ -414,12 +419,15 @@ class ContigMap:
             hal_idx0_receptor,
         )
 
-    def get_mappings(self):
+    def get_mappings(self, output_pdb_idx=None):
+        output = self.hal if output_pdb_idx is None else output_pdb_idx
         mappings = {}
+        if output_pdb_idx is not None:
+            mappings["output_pdb_idx"] = output_pdb_idx
         mappings["con_ref_pdb_idx"] = [i for i in self.inpaint if i != ("_", "_")]
         mappings["con_hal_pdb_idx"] = [
-            self.inpaint_hal[i]
-            for i in range(len(self.inpaint_hal))
+            output[i]
+            for i in range(len(self.inpaint))
             if self.inpaint[i] != ("_", "_")
         ]
         mappings["con_ref_idx0"] = np.array(self.ref_idx0_inpaint)
@@ -429,15 +437,13 @@ class ContigMap:
                 i for i in self.ref if i != ("_", "_")
             ]
             mappings["complex_con_hal_pdb_idx"] = [
-                self.hal[i] for i in range(len(self.hal)) if self.ref[i] != ("_", "_")
+                output[i] for i in self.hal_idx0
             ]
             mappings["receptor_con_ref_pdb_idx"] = [
                 i for i in self.receptor if i != ("_", "_")
             ]
             mappings["receptor_con_hal_pdb_idx"] = [
-                self.receptor_hal[i]
-                for i in range(len(self.receptor_hal))
-                if self.receptor[i] != ("_", "_")
+                output[len(self.inpaint) + i] for i in self.hal_idx0_receptor
             ]
             mappings["complex_con_ref_idx0"] = np.array(self.ref_idx0)
             mappings["complex_con_hal_idx0"] = np.array(self.hal_idx0)

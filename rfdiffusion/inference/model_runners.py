@@ -218,10 +218,13 @@ class Sampler:
         This should ensure that whenever a feature is added in the training setup, it is accounted for in the inference script.
 
         """
-        # get overrides to re-apply after building the config from the checkpoint
-        overrides = []
+        # Save Hydra's typed values before replacing defaults with checkpoint settings.
+        overrides = {}
         if HydraConfig.initialized():
-            overrides = HydraConfig.get().overrides.task
+            for override in HydraConfig.get().overrides.task:
+                key, assignment, _ = override.lstrip("+").partition("=")
+                if assignment and key.split(".")[0] in ("model", "diffuser", "preprocess"):
+                    overrides[key] = OmegaConf.select(self._conf, key)
         print("Assembling -model, -diffuser and -preprocess configs from checkpoint")
 
         for cat in ["model", "diffuser", "preprocess"]:
@@ -234,20 +237,9 @@ class Sampler:
                 except:
                     pass
 
-        # add overrides back in again
-        for override in overrides:
-            if override.split(".")[0] in ["model", "diffuser", "preprocess"]:
-                print(
-                    f'WARNING: You are changing {override.split("=")[0]} from the value this model was trained with. Are you sure you know what you are doing?'
-                )
-                mytype = type(
-                    self._conf[override.split(".")[0]][
-                        override.split(".")[1].split("=")[0]
-                    ]
-                )
-                self._conf[override.split(".")[0]][
-                    override.split(".")[1].split("=")[0]
-                ] = mytype(override.split("=")[1])
+        for key, value in overrides.items():
+            print(f"WARNING: Overriding checkpoint setting {key} with {value!r}")
+            OmegaConf.update(self._conf, key, value, merge=False)
 
     def load_model(self):
         """Create RosettaFold model from preloaded checkpoint."""
@@ -332,6 +324,8 @@ class Sampler:
         self.hotspot_0idx = iu.get_idx0_hotspots(
             self.mappings, self.ppi_conf, self.binderlen
         )
+        if self.hotspot_0idx and self.preprocess_conf.d_t1d < 24:
+            raise ValueError("This checkpoint has no hotspot input channel")
 
         #####################################
         ### Initialise Potentials Manager ###
@@ -365,7 +359,9 @@ class Sampler:
         all_chains = {contig_ref[0] for contig_ref in self.contig_map.ref}
         available_chains = sorted(list(set(string.ascii_letters) - all_chains))
 
-        # Iterate over each chain
+        # A generated chain must not share an output identity with a receptor chain.
+        receptor_chains = {chain for chain, _ in contig_map.receptor}
+        generated_chains = set()
         for last_res in length_bound:
             chain_ids = {
                 contig_ref[0] for contig_ref in self.contig_map.ref[first_res:last_res]
@@ -375,22 +371,14 @@ class Sampler:
             if "_" in chain_ids:
                 self.idx_pdb += [idx + 1 for idx in range(last_res - first_res)]
                 chain_ids = chain_ids - {"_"}
-                # If there are no fixed residues that have a chain id, pick the first available letter
-                if not chain_ids:
+                if len(chain_ids) > 1:
+                    raise ValueError(f"Multiple source chain IDs in one designed chain: {chain_ids}")
+                chain_id = next(iter(chain_ids), None)
+                if chain_id is None or chain_id in receptor_chains | generated_chains:
                     if not available_chains:
-                        raise ValueError(
-                            f"No available chains!  You are trying to design a new chain, and you have "
-                            f"already used all upper- and lower-case chain ids (up to 52 chains): "
-                            f"{','.join(all_chains)}."
-                        )
-                    chain_id = available_chains[0]
-                    available_chains.remove(chain_id)
-                # Otherwise, use the chain of the fixed (motif) residues
-                else:
-                    assert (
-                        len(chain_ids) == 1
-                    ), f"Error: Multiple chain IDs in chain: {chain_ids}"
-                    chain_id = list(chain_ids)[0]
+                        raise ValueError("No unused PDB chain ID for a designed chain")
+                    chain_id = available_chains.pop(0)
+                generated_chains.add(chain_id)
                 self.chain_idx += [chain_id] * (last_res - first_res)
             # If this is a fixed chain, maintain the chain and residue numbering
             else:
@@ -404,9 +392,30 @@ class Sampler:
                 self.chain_idx += [list(chain_ids)[0]] * (last_res - first_res)
             first_res = last_res
 
+        output_keys = list(zip(self.chain_idx, self.idx_pdb))
+        if self.symmetry is None and len(set(output_keys)) != len(output_keys):
+            raise ValueError("Contig produces duplicate output PDB residue identifiers")
+
         ####################################
         ### Generate initial coordinates ###
         ####################################
+
+        partial_T = self.diffuser_conf.partial_T
+        if self.contig_conf.provide_seq is not None and not partial_T:
+            raise ValueError("provide_seq requires positive partial diffusion time")
+        if partial_T and (not isinstance(partial_T, int) or not 1 <= partial_T <= self.T):
+            raise ValueError(f"partial_T must be an integer between 1 and {self.T}")
+        if partial_T:
+            required_rows = list(range(len(xyz_27)))
+        else:
+            required_rows = [
+                ref for ref, out in zip(contig_map.ref_idx0, contig_map.hal_idx0)
+                if contig_map.inpaint_str[out]
+            ]
+        missing = [row for row in required_rows if not mask_27[row, :3].all()]
+        if missing:
+            keys = [self.target_feats["pdb_idx"][row] for row in missing]
+            raise ValueError(f"Missing N, CA or C coordinates for input residues {keys}")
 
         if self.diffuser_conf.partial_T:
             assert (
@@ -470,6 +479,7 @@ class Sampler:
             atom_mask_mapped.squeeze(),
             diffusion_mask=self.diffusion_mask.squeeze(),
             t_list=t_list,
+            include_motif_sidechains=self.preprocess_conf.motif_sidechain_input,
         )
         xT = fa_stack[-1].squeeze()[:, :14, :]
         xt = torch.clone(xT)
@@ -589,9 +599,6 @@ class Sampler:
         """
 
         L = seq.shape[0]
-        T = self.T
-        binderlen = self.binderlen
-        target_res = self.ppi_conf.hotspot_res
 
         ##################
         ### msa_masked ###
@@ -636,10 +643,11 @@ class Sampler:
         #############
         ### xyz_t ###
         #############
+        xyz_t = xyz_t.clone()
         if self.preprocess_conf.sidechain_input:
-            xyz_t[torch.where(seq == 21, True, False), 3:, :] = float("nan")
+            xyz_t[seq[:, 21].bool(), 3:, :] = float("nan")
         else:
-            xyz_t[~self.mask_str.squeeze(), 3:, :] = float("nan")
+            xyz_t[~self.mask_str.reshape(-1), 3:, :] = float("nan")
 
         xyz_t = xyz_t[None, None]
         xyz_t = torch.cat((xyz_t, torch.full((1, 1, L, 13, 3), float("nan"))), dim=3)
@@ -661,8 +669,13 @@ class Sampler:
         alpha, _, alpha_mask, _ = util.get_torsions(
             xyz_t.reshape(-1, L, 27, 3), seq_tmp, TOR_INDICES, TOR_CAN_FLIP, REF_ANGLES
         )
-        alpha_mask = torch.logical_and(alpha_mask, ~torch.isnan(alpha[..., 0]))
-        alpha[torch.isnan(alpha)] = 0.0
+        # The next row need not be peptide-bonded (chain break or cropped gap).
+        bonded = idx.diff(dim=-1) == 1
+        alpha_mask[:, :-1, 0] &= bonded
+        alpha_mask[:, 1:, 1] &= bonded
+        neutral_angle = alpha.new_tensor([1.0, 0.0])
+        alpha[:, :-1, 0] = torch.where(bonded[..., None], alpha[:, :-1, 0], neutral_angle)
+        alpha[:, 1:, 1] = torch.where(bonded[..., None], alpha[:, 1:, 1], neutral_angle)
         alpha = alpha.reshape(1, -1, L, 10, 2)
         alpha_mask = alpha_mask.reshape(1, -1, L, 10, 1)
         alpha_t = torch.cat((alpha, alpha_mask), dim=-1).reshape(1, -1, L, 30)
@@ -687,14 +700,8 @@ class Sampler:
                     "WARNING: you're using a model trained on complexes and hotspot residues, without specifying hotspots.\
                          If you're doing monomer diffusion this is fine"
                 )
-                hotspot_idx = []
             else:
-                hotspots = [(i[0], int(i[1:])) for i in self.ppi_conf.hotspot_res]
-                hotspot_idx = []
-                for i, res in enumerate(self.contig_map.con_ref_pdb_idx):
-                    if res in hotspots:
-                        hotspot_idx.append(self.contig_map.hal_idx0[i])
-                hotspot_tens[hotspot_idx] = 1.0
+                hotspot_tens[self.hotspot_0idx] = 1.0
 
             # Add blank (legacy) feature and hotspot tensor
             t1d = torch.cat(
@@ -775,16 +782,17 @@ class Sampler:
         #####################
 
         if t > final_step:
-            seq_t_1 = nn.one_hot(seq_init, num_classes=22).to(self.device)
+            seq_t_1 = seq_init.clone()
             x_t_1, px0 = self.denoiser.get_next_pose(
                 xt=x_t,
                 px0=px0,
                 t=t,
                 diffusion_mask=self.mask_str.squeeze(),
                 align_motif=self.inf_conf.align_motif,
+                include_motif_sidechains=self.preprocess_conf.motif_sidechain_input,
             )
         else:
-            x_t_1 = torch.clone(px0).to(x_t.device)
+            x_t_1 = px0.to(x_t.device).clone()
             seq_t_1 = torch.clone(seq_init)
             px0 = px0.to(x_t.device)
 
@@ -890,7 +898,7 @@ class SelfConditioning(Sampler):
                 f"Timestep {t}, input to next step: { seq2chars(torch.argmax(seq_t_1, dim=-1).tolist())}"
             )
         else:
-            x_t_1 = torch.clone(px0).to(x_t.device)
+            x_t_1 = px0.to(x_t.device).clone()
             px0 = px0.to(x_t.device)
 
         ######################
@@ -1104,6 +1112,8 @@ class ScaffoldedSampler(SelfConditioning):
         self.hotspot_0idx = iu.get_idx0_hotspots(
             self.mappings, self.ppi_conf, self.binderlen
         )
+        if self.hotspot_0idx and self.preprocess_conf.d_t1d < 24:
+            raise ValueError("This checkpoint has no hotspot input channel")
 
         #########################
         ### Set up potentials ###

@@ -1,0 +1,4 @@
+repo_dir: ..
+python: python3.9
+end_to_end: false
+complex_checkpoint: ../models/Complex_base_ckpt.pt

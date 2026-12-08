@@ -1,0 +1,43 @@
+from pathlib import Path
+
+STAGE = Path(workflow.basedir).resolve()
+configfile: str(STAGE / "config.yaml")
+workdir: str(STAGE)
+
+REPO = (STAGE / config["repo_dir"]).resolve()
+PYTHON = config["python"]
+CHECKPOINT = (STAGE / config["complex_checkpoint"]).resolve()
+E2E_FLAG = "--end-to-end" if config["end_to_end"] else ""
+SOURCE = [str(path) for path in sorted((REPO / "rfdiffusion").rglob("*.py"))]
+PDB = str(REPO / "examples/input_pdbs/insulin_target.pdb")
+
+
+rule all:
+    input:
+        "results/test_reports/regression.json"
+
+
+rule regression:
+    input:
+        source=SOURCE,
+        cli=str(REPO / "scripts/run_inference.py"),
+        target=PDB,
+        tests=["tests/test_regression.py", "tests/load_components.py"],
+        settings="config.yaml",
+        checkpoint=[str(CHECKPOINT)] if E2E_FLAG and CHECKPOINT.is_file() else [],
+    output:
+        "results/test_reports/regression.json"
+    log:
+        "results/logs/regression.log"
+    params:
+        python=PYTHON,
+        repo=str(REPO),
+        checkpoint=str(CHECKPOINT),
+        e2e=E2E_FLAG,
+    shell:
+        """
+        PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+            {params.python:q} -B tests/test_regression.py --repo {params.repo:q} \
+            --report {output:q} --checkpoint {params.checkpoint:q} {params.e2e} \
+            > {log:q} 2>&1
+        """

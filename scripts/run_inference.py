@@ -15,6 +15,7 @@ See https://hydra.cc/docs/advanced/hydra-command-line-flags/ for more options.
 
 """
 
+import json
 import re
 import os, time, pickle
 import torch
@@ -57,10 +58,11 @@ def main(conf: HydraConfig) -> None:
     design_startnum = sampler.inf_conf.design_startnum
     if sampler.inf_conf.design_startnum == -1:
         existing = glob.glob(sampler.inf_conf.output_prefix + "*.pdb")
+        existing += glob.glob(sampler.inf_conf.output_prefix + "*_qc.json")
         indices = [-1]
         for e in existing:
             print(e)
-            m = re.match(".*_(\d+)\.pdb$", e)
+            m = re.match(r".*_(\d+)(?:\.pdb|_qc\.json)$", e)
             print(m)
             if not m:
                 continue
@@ -119,7 +121,7 @@ def main(conf: HydraConfig) -> None:
         plddt_stack = torch.stack(plddt_stack)
 
         # Save outputs
-        os.makedirs(os.path.dirname(out_prefix), exist_ok=True)
+        os.makedirs(os.path.dirname(out_prefix) or ".", exist_ok=True)
         final_seq = seq_stack[-1]
 
         # Output glycines, except for motif region
@@ -130,19 +132,37 @@ def main(conf: HydraConfig) -> None:
         bfacts = torch.ones_like(final_seq.squeeze())
         # make bfact=0 for diffused coordinates
         bfacts[torch.where(torch.argmax(seq_init, dim=-1) == 21, True, False)] = 0
-        # pX0 last step
-        out = f"{out_prefix}.pdb"
+        raw = denoised_xyz_stack[0, :, :4]
+        numbers = sampler.idx_pdb if sampler.idx_pdb is not None else range(1, len(final_seq) + 1)
+        output_pdb_idx = list(zip(sampler.chain_idx, numbers))
+        qc = None
+        reference_pose = None
+        if (
+            sampler.symmetry is None
+            and not isinstance(sampler, iu.model_runners.ScaffoldedSampler)
+            and sampler.binderlen and sampler.contig_map.receptor
+        ):
+            reference_pose, qc = iu.assess_binder_complex(
+                raw, sampler.binderlen, sampler.contig_map, sampler.target_feats,
+                sampler.hotspot_0idx, output_pdb_idx,
+            )
+            if qc["status"] == "rejected":
+                path = f"{out_prefix}_qc.json"
+                if os.path.exists(f"{out_prefix}.pdb"):
+                    # An explicitly forced rerun must not replace an earlier accepted result.
+                    path = f"{out_prefix}_rejected_qc.json"
+                with open(path, "w") as stream:
+                    json.dump(qc, stream, indent=2, allow_nan=False)
+                log.warning("Rejected %s: %s", out_prefix, ", ".join(qc["reasons"]))
+                continue
 
-        # Now don't output sidechains
-        writepdb(
-            out,
-            denoised_xyz_stack[0, :, :4],
-            final_seq,
-            sampler.binderlen,
-            chain_idx=sampler.chain_idx,
-            bfacts=bfacts,
-            idx_pdb=sampler.idx_pdb
-        )
+        pdb_labels = dict(chain_idx=sampler.chain_idx, bfacts=bfacts, idx_pdb=sampler.idx_pdb)
+        writepdb(f"{out_prefix}.pdb", raw, final_seq, sampler.binderlen, **pdb_labels)
+        if reference_pose is not None:
+            writepdb(
+                f"{out_prefix}_ref_target.pdb", reference_pose,
+                final_seq, sampler.binderlen, **pdb_labels,
+            )
 
         # run metadata
         trb = dict(
@@ -154,8 +174,14 @@ def main(conf: HydraConfig) -> None:
             time=time.time() - start_time,
         )
         if hasattr(sampler, "contig_map"):
-            for key, value in sampler.contig_map.get_mappings().items():
-                trb[key] = value
+            trb.update(sampler.contig_map.get_mappings(output_pdb_idx=output_pdb_idx))
+            if sampler.hotspot_0idx is not None:
+                trb["hotspot_idx0"] = sampler.hotspot_0idx
+                trb["hotspot_pdb_idx"] = [output_pdb_idx[i] for i in sampler.hotspot_0idx]
+        if qc is not None:
+            trb["qc"] = qc
+            with open(f"{out_prefix}_qc.json", "w") as stream:
+                json.dump(qc, stream, indent=2, allow_nan=False)
         with open(f"{out_prefix}.trb", "wb") as f_out:
             pickle.dump(trb, f_out)
 
@@ -175,6 +201,7 @@ def main(conf: HydraConfig) -> None:
                 use_hydrogens=False,
                 backbone_only=False,
                 chain_ids=sampler.chain_idx,
+                idx_pdb=sampler.idx_pdb,
             )
 
             out = f"{traj_prefix}_pX0_traj.pdb"
@@ -186,6 +213,7 @@ def main(conf: HydraConfig) -> None:
                 use_hydrogens=False,
                 backbone_only=False,
                 chain_ids=sampler.chain_idx,
+                idx_pdb=sampler.idx_pdb,
             )
 
         if conf.inference.empty_cache_per_design and torch.cuda.is_available():

@@ -115,7 +115,7 @@ def get_tor_mask(seq, torsion_indices, mask_in=None):
         ti1 = torch.gather(mask_in, 2, torsion_indices[seq, :, 1])
         ti2 = torch.gather(mask_in, 2, torsion_indices[seq, :, 2])
         ti3 = torch.gather(mask_in, 2, torsion_indices[seq, :, 3])
-        is_valid = torch.stack((ti0, ti1, ti2, ti3), dim=-2).all(dim=-1)
+        is_valid = torch.stack((ti0, ti1, ti2, ti3), dim=-1).all(dim=-1)
         tors_mask[..., 3:7] = torch.logical_and(tors_mask[..., 3:7], is_valid)
         tors_mask[:, :, 7] = torch.logical_and(
             tors_mask[:, :, 7], mask_in[:, :, 4]
@@ -210,10 +210,9 @@ def get_torsions(
         dim=-1,
     )
 
-    mask0 = torch.isnan(torsions[..., 0]).nonzero()
-    mask1 = torch.isnan(torsions[..., 1]).nonzero()
-    torsions[mask0[:, 0], mask0[:, 1], mask0[:, 2], 0] = 1.0
-    torsions[mask1[:, 0], mask1[:, 1], mask1[:, 2], 1] = 0.0
+    finite = torch.isfinite(torsions).all(dim=-1)
+    tors_mask &= finite
+    torsions[~finite] = torsions.new_tensor([1.0, 0.0])
 
     # alt chis
     torsions_alt = torsions.clone()
@@ -332,6 +331,8 @@ def writepdb(
                 ctr += 1
         elif atomscpu.shape[1] == 4:
             for j, atm_j in enumerate([" N  ", " CA ", " C  ", " O  "]):
+                if not torch.isfinite(atomscpu[i, j]).all():
+                    continue
                 f.write(
                     "%-6s%5s %4s %3s %s%4d    %8.3f%8.3f%8.3f%6.2f%6.2f\n"
                     % (
@@ -666,6 +667,7 @@ def writepdb_multi(
     backbone_only=False,
     chain_ids=None,
     use_hydrogens=True,
+    idx_pdb=None,
 ):
     """
     Function for writing multiple structural states of the same sequence into a single
@@ -678,18 +680,19 @@ def writepdb_multi(
         T = atoms_stack.shape[0]
         seq_stack = torch.tile(seq_stack, (T, 1))
     seq_stack = seq_stack.cpu()
-    for atoms, scpu in zip(atoms_stack, seq_stack):
+    for model, (atoms, scpu) in enumerate(zip(atoms_stack, seq_stack), start=1):
+        f.write(f"MODEL     {model:4d}\n")
         ctr = 1
         atomscpu = atoms.cpu()
         Bfacts = torch.clamp(bfacts.cpu(), 0, 1)
         for i, s in enumerate(scpu):
             atms = aa2long[s]
-            for j, atm_j in enumerate(atms):
+            for j, atm_j in enumerate(atms[:atomscpu.shape[1]]):
                 if backbone_only and j >= N_BACKBONE_ATOMS:
                     break
                 if not use_hydrogens and j >= N_HEAVY:
                     break
-                if (atm_j is None) or (torch.all(torch.isnan(atomscpu[i, j]))):
+                if (atm_j is None) or (not torch.isfinite(atomscpu[i, j]).all()):
                     continue
                 chain_id = "A"
                 if chain_ids is not None:
@@ -702,7 +705,7 @@ def writepdb_multi(
                         atm_j,
                         num2aa[s],
                         chain_id,
-                        i + 1,
+                        i + 1 if idx_pdb is None else idx_pdb[i],
                         atomscpu[i, j, 0],
                         atomscpu[i, j, 1],
                         atomscpu[i, j, 2],
